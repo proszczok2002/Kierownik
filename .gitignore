@@ -1,0 +1,17 @@
+/AGENTS.md
+/WORK_STATE.md
+/build/
+/dist/
+/niepotrzebne/
+/tools/
+/vendor/telegram-api/
+/weryfikacja/
+bin/
+obj/
+.vs/
+.env
+.env.*
+*.user
+*.suo
+ustawienia.json
+dane/
