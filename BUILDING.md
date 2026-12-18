@@ -10,7 +10,7 @@ Uruchom w katalogu repozytorium polecenie:
 
 Jeśli ISCC.exe jest w PATH, parametr `-Compiler` można pominąć. Ścieżkę do własnego SDK można wskazać przez `-DotNet`.
 
-Skrypt kompiluje samodzielny EXE win-x64 i przygotowuje instalator z sumą SHA-256 w katalogu `dist`. Przy pierwszej budowie pobiera oznaczony wersją pakiet Telegram Bot API dla Windows ze strony autora i sprawdza jego SHA-256. Pakiet można też przygotować wcześniej z lokalnego ZIP-a.
+Skrypt kompiluje EXE win-x64 wymagający .NET Desktop Runtime 10 x64 i przygotowuje instalator z sumą SHA-256 w katalogu `Installfiles`. Opcja `-WorkDirectory` wskazuje katalog na pliki pośrednie. Przy pierwszej budowie skrypt pobiera oznaczony wersją pakiet Telegram Bot API dla Windows ze strony autora i sprawdza jego SHA-256. Pakiet można też przygotować wcześniej z lokalnego ZIP-a.
 
 ```powershell
 .\installer\Prepare-BotApi.ps1 -Archive 'C:\Pobrane\telegram-bot-api-windows-x64-10.5.1.zip'
@@ -18,7 +18,7 @@ Skrypt kompiluje samodzielny EXE win-x64 i przygotowuje instalator z sumą SHA-2
 
 ## Testy
 
-Test uruchamia lokalną atrapę Bot API, używa fikcyjnych danych i zapisuje próbki we wskazanym katalogu. Zlecenia restartu Windows i NVDA są symulowane.
+Test uruchamia lokalną atrapę Bot API, używa fikcyjnych danych i zapisuje próbki we wskazanym katalogu. Zlecenia wyłączenia i restartu Windows oraz restartu NVDA są symulowane.
 
 ```powershell
 .\installer\Prepare-BotApi.ps1

@@ -2,13 +2,15 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
+    <SelfContained>false</SelfContained>
+    <PublishSelfContained>false</PublishSelfContained>
+    <UseAppHost>true</UseAppHost>
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Kierownik</AssemblyName>
     <Product>Kierownik</Product>
-    <Version>1.0.2</Version>
-    <RuntimeFrameworkVersion>10.0.15</RuntimeFrameworkVersion>
+    <Version>1.0.3</Version>
     <ApplicationIcon>../installer/Kierownik.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>

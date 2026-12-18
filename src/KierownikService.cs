@@ -24,7 +24,7 @@ internal sealed class KierownikService : ServiceBase
         {
             try
             {
-                var bot = new Bot(AppStorage.Installed, SystemActions.RestartNvda, SystemActions.RestartWindows);
+                var bot = new Bot(AppStorage.Installed, SystemActions.RestartNvda, WindowsPower.Request);
                 await bot.Run(stop.Token);
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }

@@ -1,6 +1,6 @@
-# Kierownik 1.0.2
+# Kierownik
 
-Kierownik odbiera polecenia z prywatnego czatu Telegram i obsługuje komputer z Windows. Ma ikonę w zasobniku, skrót na pulpicie i wpis w „Programy i funkcje”. Usługa „Kierownik” startuje wraz z systemem, a ikona pojawia się po zalogowaniu. Instalator jest dla Windows x64 i zawiera środowisko .NET oraz lokalne Bot API.
+Kierownik odbiera polecenia z prywatnego czatu Telegram i obsługuje komputer z Windows. Ma ikonę w zasobniku, skrót na pulpicie i wpis w „Programy i funkcje”. Usługa „Kierownik” startuje wraz z systemem, a ikona pojawia się po zalogowaniu. Instalator 1.0.3 zawiera lokalne Bot API i wymaga [.NET Desktop Runtime 10 dla Windows x64](https://dotnet.microsoft.com/download/dotnet/10.0).
 
 ## Pobieranie
 
@@ -31,13 +31,18 @@ Jeśli bot pracował już na publicznym API i przenosisz go do lokalnego, zatrzy
 - /status podaje nazwę komputera, wersję Windows, czas ostatniego uruchomienia, czas pracy i pamięć RAM.
 - /dyski pokazuje wolne miejsce na dyskach lokalnych.
 - /diagnoza pokazuje wykryte procesy NVDA w sesjach Windows, wynik próby TCP do wskazanego serwera Remote oraz do pięciu ostatnich błędów i zdarzeń krytycznych z dziennika System z ostatnich 24 godzin.
-- /restart daje 90 sekund na odpowiedź „tak” lub „nie”. Po odpowiedzi „tak” Kierownik zleca Windows restart bez wymuszania zamknięcia aplikacji. Gdy po nowym rozruchu Windows bot odzyska połączenie z Telegramem, przyśle osobną wiadomość, że jest online.
+- `/wylacz` wyłącza komputer po potwierdzeniu.
+- `/wylaczpo 300` wyłącza komputer 300 sekund po potwierdzeniu.
+- `/restart` uruchamia Windows ponownie po potwierdzeniu.
+- `/restartpo 300` uruchamia Windows ponownie 300 sekund po potwierdzeniu.
 - /nvda ponownie uruchamia wskazany nvda.exe w sesji wybranego konta Windows. Kierownik wybiera aktywną sesję, a gdy jej nie ma, jedną rozłączoną sesję RDP. Usługa zamyka wyłącznie proces NVDA z tej sesji należący do wskazanego konta. Nowa kopia startuje jako użytkownik. Żeby włączyć komendę, wskaż konto Windows i ścieżkę do nvda.exe.
 - /pliki pokazuje nazwy i rozmiary plików z folderu wymiany. /pliki 2 otwiera drugą stronę.
 - /pobierz nazwa.ext przesyła wskazany plik z folderu wymiany. Obowiązuje dokładna nazwa z /pliki.
 - Dokument, zdjęcie, dźwięk lub film wysłany do bota trafi do folderu wymiany. Po zakończeniu albumu lub serii plików wysłanych jeden po drugim dostaniesz jedną zbiorczą wiadomość z wynikami. Zdjęcie w pełnej jakości wyślij jako plik. Jeśli plik o danej nazwie już istnieje, Kierownik dopisze numer do nowego pliku.
 
-Restart Windows i NVDA są początkowo wyłączone. Kierownik pomija polecenia starsze niż 10 minut, aktualizacje z grup i wiadomości innych użytkowników. Właściciel może przekazywać pliki z Telegrama. Polecenia sterujące wpisuje bezpośrednio w czacie. Przerwane polecenie trzeba ponowić w Telegramie.
+Wyłączenie komputera, restart Windows i restart NVDA są początkowo wyłączone. Włącz potrzebne opcje w **Ustawienia → Windows**. Wyłączenie oraz restart komputera wymagają odpowiedzi „tak” w ciągu 90 sekund. Odpowiedź „nie” anuluje oczekujące potwierdzenie. Komendy `/wylaczpo` i `/restartpo` przyjmują całkowitą liczbę sekund od 1 do 315360000. Windows odlicza czas i może zaczekać na zapisanie otwartych dokumentów. Podczas odliczania możesz anulować operację lokalnie w Windows poleceniem `shutdown /a`. Po restarcie Kierownik powiadomi Cię w Telegramie, gdy odzyska połączenie.
+
+Kierownik pomija polecenia starsze niż 10 minut, aktualizacje z grup i wiadomości innych użytkowników. Właściciel może przekazywać pliki z Telegrama. Polecenia sterujące wpisuje bezpośrednio w czacie. Przerwane polecenie trzeba ponowić w Telegramie.
 
 ## Obsługa lokalna
 

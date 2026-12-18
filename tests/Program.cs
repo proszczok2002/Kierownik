@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Runtime.ExceptionServices;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Kierownik;
@@ -25,9 +27,9 @@ var builder = WebApplication.CreateSlimBuilder([]);
 builder.Logging.ClearProviders();
 builder.WebHost.ConfigureKestrel(server => server.Listen(IPAddress.Loopback, 0));
 await using var app = builder.Build();
-ConcurrentQueue<object> updates = new();
+ConcurrentQueue<(long Id, object Value)> updates = new();
 ConcurrentQueue<string> replies = new();
-int restarts = 0;
+ConcurrentQueue<PowerRequest> powerRequests = new();
 int nvda = 0;
 int uploads = 0;
 int polls = 0;
@@ -35,9 +37,10 @@ int updateBatchLimit = 20;
 int failedReturnNotices = 0;
 int returnNoticeAttempts = 0;
 bool failNextReturnNotice = false;
-bool restartAccepted = true;
+int powerError = 0;
+bool disableShutdownOnAcknowledgment = false;
 long nextId = 0;
-bool gotMenu = false;
+string[] menu = [];
 bool redirectTarget = false;
 
 app.MapPost($"/bot{Token}/{{method}}", async (string method, HttpContext context) =>
@@ -62,19 +65,21 @@ app.MapPost($"/bot{Token}/{{method}}", async (string method, HttpContext context
             return Results.Json(new { ok = true, result = new { username = "kierownik_fixture" } });
         case "setMyCommands":
             Equal(Owner, data.GetProperty("scope").GetProperty("chat_id").GetInt64(), "prywatny zakres menu");
-            gotMenu = true;
+            Volatile.Write(ref menu, data.GetProperty("commands").EnumerateArray().Select(x => x.String("command")!).ToArray());
             return Results.Json(new { ok = true, result = true });
         case "getUpdates":
             Interlocked.Increment(ref polls);
-            var items = new List<object>();
-            while (items.Count < Volatile.Read(ref updateBatchLimit) && updates.TryDequeue(out var update))
-                items.Add(update);
-            if (items.Count == 0)
+            long offset = data.Number("offset") ?? 0;
+            var items = updates.Where(update => update.Id >= offset).Take(Volatile.Read(ref updateBatchLimit))
+                .Select(update => update.Value).ToArray();
+            if (items.Length == 0)
                 await Task.Delay(150, context.RequestAborted);
             return Results.Json(new { ok = true, result = items });
         case "sendMessage":
             Equal(Owner, data.GetProperty("chat_id").GetInt64(), "adresat odpowiedzi");
             string reply = data.String("text")!;
+            if (reply == "Zlecam Windows wyłączenie komputera." && Volatile.Read(ref disableShutdownOnAcknowledgment))
+                storage.SaveSettings(storage.LoadSettings() with { AllowShutdown = false });
             if (reply.Contains("Kierownik jest online."))
             {
                 Interlocked.Increment(ref returnNoticeAttempts);
@@ -120,11 +125,13 @@ await File.WriteAllTextAsync(Path.Combine(root, "outside.txt"), "poza folderem",
 var config = new Settings
 {
     Enabled = true, Owner = Owner, ProtectedToken = Settings.ProtectToken(Token), Mode = ApiMode.Existing,
-    LocalAddress = url, AllowRestart = true, AllowNvda = true, Inbox = inbox, ApiFiles = apiRoot, TransferLimitMb = 1,
+    LocalAddress = url, AllowRestart = true, AllowShutdown = true, AllowNvda = true,
+    Inbox = inbox, ApiFiles = apiRoot, TransferLimitMb = 1,
     NvdaRemoteAddress = new Uri(url).Authority, DiskAlertVolumes = "X:"
 };
 storage.SaveSettings(config);
 Check(config == storage.LoadSettings(), "odczyt ustawień");
+CheckStateReplacement();
 Check(Token == storage.LoadSettings().ReadToken(), "DPAPI");
 Check(!File.ReadAllText(Path.Combine(storage.PrivateDir, "ustawienia.json")).Contains(Token), "brak jawnego tokenu");
 string customNvda = Path.Combine(root, "NVDA profil testowy");
@@ -177,19 +184,27 @@ using (var probe = new TcpListener(IPAddress.Loopback, 0))
 }
 
 Check(SystemActions.LastBoot() is { RecordId: > 0 }, "odczyt zdarzenia rozruchu z rzeczywistego dziennika Windows");
+CheckShutdownPrivilege();
 BootStamp currentBoot = new(111, DateTimeOffset.UtcNow.AddHours(-2));
+var confirmationClock = new TestClock();
 Bot CreateBot() => new(storage, (_, _) =>
 {
     Interlocked.Increment(ref nvda);
     return Task.FromResult("NVDA w testowej sesji.");
-}, _ =>
+}, request =>
 {
-    Check(storage.LoadRestartNotice()?.PreviousBoot == Volatile.Read(ref currentBoot),
-        "oczekiwanie na nowy rozruch zapisano przed zleceniem restartu");
-    Interlocked.Increment(ref restarts);
-    return Task.FromResult(Volatile.Read(ref restartAccepted));
+    if (request.Restart)
+    {
+        var notice = storage.LoadRestartNotice();
+        Check(notice is not null && notice.PreviousBoot == Volatile.Read(ref currentBoot) && notice.DelaySeconds == request.DelaySeconds,
+            "oczekiwanie na nowy rozruch i opóźnienie zapisano przed zleceniem restartu");
+    }
+    int error = Volatile.Read(ref powerError);
+    if (error != 0)
+        throw new Win32Exception(error);
+    powerRequests.Enqueue(request);
 }, () => Volatile.Read(ref currentBoot),
-    new DiskMonitoring(storage, () => [new DiskSpace("X:", 5L << 30, 30L << 30)]));
+    new DiskMonitoring(storage, () => [new DiskSpace("X:", 5L << 30, 30L << 30)]), confirmationClock);
 var workerStop = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
 Task worker = CreateBot().Run(workerStop.Token);
 try
@@ -206,7 +221,8 @@ try
     Enqueue("/nvda");
     await Until(() => replies.Any(x => x.Contains("NVDA w testowej sesji")));
     Equal(1, nvda, "tylko prywatny czat właściciela uruchamia NVDA");
-    Check(gotMenu, "zarejestrowano prywatne menu");
+    Check(new[] { "restart", "restartpo", "wylacz", "wylaczpo" }.All(Volatile.Read(ref menu).Contains),
+        "prawidłowe komendy zasilania w prywatnym menu");
     Check(replies.Any(x => x.Contains("Czas pracy:") && x.Contains("Ostatni start Windows:")) &&
         replies.Any(x => x.Contains("GiB wolne")), "odczyt systemu, rozruchu i dysków");
     var report = replies.Single(x => x.StartsWith("Diagnoza komputera"));
@@ -226,13 +242,13 @@ try
     Enqueue("nie");
     Enqueue("tak");
     await Until(() => replies.Contains("Restart Windows anulowany.") && storage.LoadState()?.NextUpdate == nextId + 1);
-    Equal(0, restarts, "obca wiadomość, przekazany tekst, poprzednia komenda i potwierdzenie po anulowaniu niczego nie restartują");
+    Check(powerRequests.IsEmpty, "obca wiadomość, przekazany tekst i potwierdzenie po anulowaniu nie restartują Windows");
     Enqueue("/restart");
     await Until(() => replies.Count(x => x.Contains("Odpowiedz „tak”")) == 2);
     Enqueue(" TAK ");
     Enqueue("tak");
-    await Until(() => Volatile.Read(ref restarts) > 0 && storage.LoadState()?.NextUpdate == nextId + 1);
-    Equal(1, restarts, "właściciel może raz potwierdzić zwykłym tak");
+    await Until(() => !powerRequests.IsEmpty && storage.LoadState()?.NextUpdate == nextId + 1);
+    Check(powerRequests.ToArray().SequenceEqual([new PowerRequest(true, 0)]), "właściciel może raz potwierdzić restart zwykłym tak");
     Check(storage.LoadRestartNotice() is not null, "powiadomienie czeka na ponowny rozruch");
 
     await RestartWorker();
@@ -248,12 +264,96 @@ try
     await RestartWorker();
     Equal(2, returnNoticeAttempts, "kolejny start usługi nie powiela wysłanego komunikatu");
 
-    Volatile.Write(ref restartAccepted, false);
+    Volatile.Write(ref powerError, 5);
     Enqueue("/restart");
     await Until(() => replies.Count(x => x.Contains("Odpowiedz „tak”")) == 3);
     Enqueue("tak");
     await Until(() => replies.Any(x => x.Contains("Windows odrzucił polecenie restartu")));
     Check(storage.LoadRestartNotice() is null, "odrzucony restart nie zostawia oczekującej wiadomości");
+    Volatile.Write(ref powerError, 0);
+
+    Enqueue("/pomoc");
+    Enqueue("/restart 300");
+    Enqueue("/wylaczpo");
+    Enqueue("/wylaczpo 0");
+    Enqueue("/wylaczpo -3");
+    Enqueue("/restartpo 315360001");
+    Enqueue("/restartpo 4294967296");
+    Enqueue("tak");
+    await Until(() => storage.LoadState()?.NextUpdate == nextId + 1);
+    Check(replies.Any(x => x.Contains("/wylaczpo 300 –") && x.Contains("/restartpo 300 –")), "pomoc podaje jednostkę i przykłady");
+    Check(replies.Count(x => x.Contains("liczbę sekund od 1 do")) == 5 &&
+        replies.Any(x => x.Contains("/restart bez argumentów")) && powerRequests.Count == 1,
+        "odrzucanie braku czasu, zera, wartości ujemnych, przepełnień i argumentu natychmiastowego restartu");
+
+    Enqueue("/wylaczpo 300");
+    await Until(() => replies.Any(x => x.StartsWith("Wyłączyć komputer za 300 s?")));
+    Enqueue("/restartpo 600");
+    Enqueue("tak", owner: Owner - 1);
+    Enqueue("tak", forwarded: true);
+    Enqueue("tak");
+    await Until(() => replies.Contains("Windows przyjął wyłączenie komputera za 300 s."));
+    Check(replies.Any(x => x.StartsWith("Czekam na odpowiedź na poprzednie")) &&
+        powerRequests.ToArray().SequenceEqual([new PowerRequest(true, 0), new(false, 300)]),
+        "druga komenda nie podmienia potwierdzenia wyłączenia z opóźnieniem");
+    Check(storage.LoadRestartNotice() is null, "wyłączenie nie zapisuje powiadomienia po restarcie");
+
+    Enqueue("/restartpo\t600");
+    await Until(() => replies.Any(x => x.StartsWith("Zrestartować Windows za 600 s?")));
+    Enqueue("tak");
+    await Until(() => replies.Any(x => x.StartsWith("Windows przyjął restart za 600 s.")));
+    Equal(new PowerRequest(true, 600), powerRequests.Last(), "opóźnienie restartu przekazano w sekundach");
+    var scheduledNotice = storage.LoadRestartNotice()!;
+
+    Volatile.Write(ref powerError, 1115);
+    Enqueue("/restartpo 601");
+    await Until(() => replies.Any(x => x.StartsWith("Zrestartować Windows za 601 s?")));
+    Enqueue("tak");
+    await Until(() => replies.Any(x => x.Contains("ma już rozpoczętą operację")));
+    Equal(scheduledNotice, storage.LoadRestartNotice(), "odrzucenie drugiej operacji zachowuje powiadomienie o pierwszym restarcie");
+    Volatile.Write(ref powerError, 0);
+
+    Volatile.Write(ref currentBoot, new BootStamp(333, scheduledNotice.RequestedAt.AddSeconds(1)));
+    await RestartWorker();
+    Check(storage.LoadRestartNotice() is null && returnNoticeAttempts == 2,
+        "rozruch przed zaplanowanym czasem nie potwierdza restartu po czasie");
+    Enqueue("/restartpo 1");
+    await Until(() => replies.Any(x => x.StartsWith("Zrestartować Windows za 1 s?")));
+    Enqueue("tak");
+    await Until(() => replies.Any(x => x.StartsWith("Windows przyjął restart za 1 s.")));
+    scheduledNotice = storage.LoadRestartNotice()!;
+    Volatile.Write(ref currentBoot, new BootStamp(444, scheduledNotice.RequestedAt.AddSeconds(2)));
+    await RestartWorker();
+    Check(storage.LoadRestartNotice() is null && returnNoticeAttempts == 3,
+        "rozruch po odliczeniu wysyła powiadomienie o powrocie");
+
+    Enqueue("/wylaczpo 315360000");
+    await Until(() => replies.Any(x => x.StartsWith("Wyłączyć komputer za 315360000 s?")));
+    int confirmationPoll = Volatile.Read(ref polls);
+    await Until(() => Volatile.Read(ref polls) > confirmationPoll);
+    confirmationClock.Advance(TimeSpan.FromSeconds(90));
+    Enqueue("tak");
+    await Until(() => replies.Any(x => x.StartsWith("Potwierdzenie wygasło.")));
+    Equal(4, powerRequests.Count, "po 90 sekundach potwierdzenie wygasa");
+
+    Volatile.Write(ref disableShutdownOnAcknowledgment, true);
+    Enqueue("/wylacz");
+    await Until(() => replies.Count(x => x.StartsWith("Wyłączyć komputer?")) == 1);
+    Enqueue("tak");
+    await Until(() => replies.Any(x => x.StartsWith("Ustawienia zmieniły się podczas potwierdzania.")));
+    Equal(4, powerRequests.Count, "zapis ustawień podczas potwierdzenia blokuje wykonanie");
+    Volatile.Write(ref disableShutdownOnAcknowledgment, false);
+    await Until(() => !Volatile.Read(ref menu).Contains("wylaczpo"));
+    Enqueue("/wylaczpo 300");
+    await Until(() => replies.Any(x => x.StartsWith("Wyłączenie komputera jest wyłączone")));
+
+    storage.SaveSettings(config);
+    await Until(() => Volatile.Read(ref menu).Contains("wylaczpo"));
+    Enqueue("/wylacz");
+    await Until(() => replies.Count(x => x.StartsWith("Wyłączyć komputer?")) == 2);
+    Enqueue("tak");
+    await Until(() => powerRequests.Count == 5);
+    Equal(new PowerRequest(false, 0), powerRequests.Last(), "wyłączenie bez opóźnienia");
 
     Volatile.Write(ref updateBatchLimit, 2);
     Enqueue(null, file: "normal", name: "zażółć.txt");
@@ -284,7 +384,7 @@ try
     Equal(nextId + 1, storage.LoadState()!.NextUpdate, "trwały offset");
     Equal("Połączono z lokalnym Bot API.", storage.LoadStatus()!.Text, "status usługi");
     CheckSettingsWindow();
-    Console.WriteLine("OK: diagnostyka, alerty dyskowe, uprawnienia Telegrama, powiadomienie po rozruchu i transfer plików.");
+    Console.WriteLine("OK: zasilanie Windows, diagnostyka, alerty dyskowe, uprawnienia Telegrama i transfer plików.");
 }
 finally
 {
@@ -302,9 +402,10 @@ async Task CheckDiskAlerts()
     File.WriteAllText(Path.Combine(alertStore.PrivateDir, "ustawienia.json"), """{"Owner":123}""");
     var previousSettings = alertStore.LoadSettings();
     Check(previousSettings.DiskAlertVolumes.Length == 0 && previousSettings.NvdaRemoteAddress.Length == 0 &&
-        previousSettings.DiskAlertMinimumGiB == 10, "ustawienia ze starszej wersji wczytują nowe wartości domyślne");
+        previousSettings.DiskAlertMinimumGiB == 10 && !previousSettings.AllowShutdown,
+        "ustawienia ze starszej wersji wczytują nowe wartości domyślne");
 
-    var clock = new DiskTestClock();
+    var clock = new TestClock();
     IReadOnlyList<DiskSpace> samples = [new("C:", 9 * GiB, 100 * GiB), new("D:", 30 * GiB, 40 * GiB)];
     var monitor = new DiskMonitoring(alertStore, () => samples, clock);
     var monitored = previousSettings with { DiskAlertVolumes = "C:,D:" };
@@ -371,6 +472,11 @@ void CheckSettingsWindow()
             Check(tabs.AccessibilityObject.Name == "Kategorie ustawień" && tabs.TabPages.Count == 5,
                 "dostępna nazwa i pięć zakładek");
             var diagnostics = tabs.TabPages.Cast<TabPage>().Single(tab => tab.Text == "Diagnostyka");
+            var windows = tabs.TabPages.Cast<TabPage>().Single(tab => tab.Text == "Windows");
+            var shutdown = Descendants(windows).OfType<CheckBox>().Single(box => box.Text.Contains("wyłączenie"));
+            Check(shutdown.Checked && shutdown.TabStop &&
+                shutdown.AccessibilityObject.Name == "Zezwól na zdalne wyłączenie komputera",
+                "dostępna nazwa, fokus klawiatury i zapisany stan zgody na wyłączenie");
             var volumes = Descendants(diagnostics).OfType<CheckedListBox>().Single();
             Check(volumes.AccessibilityObject.Name == "Monitorowane dyski" && volumes.CheckedItems.Contains("X:"),
                 "lista monitorowanych dysków ma dostępną nazwę i pokazuje zapisany wybór");
@@ -407,6 +513,63 @@ static bool IPGlobalPropertiesHasNoListener(int port) =>
     !System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties()
         .GetActiveTcpListeners().Any(x => x.Port == port);
 
+void CheckStateReplacement()
+{
+    var isolated = new AppStorage(Path.Combine(root, "odbior-test"));
+    Directory.CreateDirectory(isolated.PrivateDir);
+    var before = new PollState("test", 10, DateTimeOffset.UtcNow);
+    var after = before with { NextUpdate = 11 };
+    isolated.SaveState(before);
+    using (var reader = File.Open(Path.Combine(isolated.PrivateDir, "odbior.json"), FileMode.Open,
+        FileAccess.Read, FileShare.Read | FileShare.Delete))
+    {
+        isolated.SaveState(after);
+        Equal(before, JsonSerializer.Deserialize<PollState>(reader), "otwarty odczyt zachowuje poprzednią migawkę offsetu");
+        Equal(after, isolated.LoadState(), "kolejny odczyt widzi atomowo zapisany nowy offset");
+    }
+
+    const int writes = 200;
+    using var start = new Barrier(2);
+    Parallel.Invoke(() =>
+    {
+        start.SignalAndWait(stop.Token);
+        for (int i = 1; i <= writes; i++)
+            isolated.SaveState(after with { NextUpdate = after.NextUpdate + i });
+    }, () =>
+    {
+        start.SignalAndWait(stop.Token);
+        for (int i = 0; i < writes * 10; i++)
+        {
+            var snapshot = isolated.LoadState();
+            if (snapshot is null || snapshot.Profile != after.Profile || snapshot.SeenAt != after.SeenAt ||
+                snapshot.NextUpdate < after.NextUpdate || snapshot.NextUpdate > after.NextUpdate + writes)
+                throw new InvalidOperationException("Równoległy odczyt zwrócił nieprawidłowy offset.");
+        }
+    });
+    Equal(after.NextUpdate + writes, isolated.LoadState()!.NextUpdate, "równoległy odczyt i zapis offsetu");
+}
+
+static void CheckShutdownPrivilege()
+{
+    using var original = WindowsIdentity.GetCurrent();
+    try
+    {
+        WindowsPower.WithShutdownPrivilege(() =>
+        {
+            using var impersonated = WindowsIdentity.GetCurrent(ifImpersonating: true);
+            Check(impersonated is not null && impersonated.User == original.User &&
+                impersonated.ImpersonationLevel == TokenImpersonationLevel.Impersonation,
+                "Win32 włącza uprawnienie do wyłączania wyłącznie w kopii tokenu używanej przez wątek");
+        });
+    }
+    catch (Win32Exception error) when (error.NativeErrorCode == 1300)
+    {
+        Console.WriteLine("Konto testowe nie ma uprawnienia SeShutdownPrivilege.");
+    }
+    using var restored = WindowsIdentity.GetCurrent(ifImpersonating: true);
+    Check(restored is null, "po próbie włączenia uprawnienia wątek wraca do tokenu procesu");
+}
+
 void Enqueue(string? command, long owner = Owner, long chat = Owner, string type = "private", bool old = false,
     bool bot = false, bool forwarded = false, string? file = null, string? name = null)
 {
@@ -421,7 +584,8 @@ void Enqueue(string? command, long owner = Owner, long chat = Owner, string type
         message["text"] = command;
     if (file is not null)
         message["document"] = new { file_id = file, file_name = name };
-    updates.Enqueue(new { update_id = ++nextId, message });
+    long id = ++nextId;
+    updates.Enqueue((id, new { update_id = id, message }));
 }
 
 async Task Until(Func<bool> ready)
@@ -454,10 +618,11 @@ static async Task ThrowsAsync<T>(Func<Task> action, string name) where T : Excep
     Check(false, name);
 }
 
-sealed class DiskTestClock : TimeProvider
+sealed class TestClock : TimeProvider
 {
     private long timestamp;
     public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-    public override long GetTimestamp() => timestamp;
-    public void Advance() => timestamp += TimeSpan.TicksPerMinute;
+    public override long GetTimestamp() => Interlocked.Read(ref timestamp);
+    public void Advance() => Advance(TimeSpan.FromMinutes(1));
+    public void Advance(TimeSpan elapsed) => Interlocked.Add(ref timestamp, elapsed.Ticks);
 }
