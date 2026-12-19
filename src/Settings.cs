@@ -1,9 +1,12 @@
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 
 namespace Kierownik;
 
@@ -23,6 +26,7 @@ internal sealed record Settings
     public string Inbox { get; init; } = "";
     public int TransferLimitMb { get; init; } = 256;
     public bool AllowRestart { get; init; }
+    public bool AllowShutdown { get; init; }
     public bool AllowNvda { get; init; }
     public string WindowsAccount { get; init; } = "";
     public string WindowsSid { get; init; } = "";
@@ -88,7 +92,7 @@ internal sealed class UserError(string message) : Exception(message);
 internal sealed record ServiceStatus(string Text, DateTimeOffset Time);
 internal sealed record PollState(string Profile, long NextUpdate, DateTimeOffset SeenAt);
 internal sealed record BootStamp(long RecordId, DateTimeOffset Time);
-internal sealed record RestartNotice(string Profile, BootStamp? PreviousBoot, DateTimeOffset RequestedAt);
+internal sealed record RestartNotice(string Profile, BootStamp? PreviousBoot, DateTimeOffset RequestedAt, uint DelaySeconds = 0);
 internal sealed record DiskAlertState(string Profile, string[] BelowThreshold);
 
 internal sealed class AppStorage(string home)
@@ -166,11 +170,56 @@ internal sealed class AppStorage(string home)
                 JsonSerializer.Serialize(file, value, JsonOptions);
                 file.Flush(flushToDisk: true);
             }
-            File.Move(temporary, path, overwrite: true);
+            ReplaceSnapshot(temporary, path);
         }
         finally
         {
             File.Delete(temporary);
         }
     }
+
+    private static void ReplaceSnapshot(string temporary, string path)
+    {
+        const uint deleteAccess = 0x00010000;
+        const uint openExisting = 3;
+        const int fileRenameInfoEx = 22;
+        const uint replaceIfExists = 1;
+        const uint posixSemantics = 2;
+
+        // FILE_RENAME_INFO contains flags, a pointer-aligned null RootDirectory, and a UTF-16 path.
+        string destination = Path.GetFullPath(path);
+        int lengthOffset = 2 * IntPtr.Size;
+        int nameOffset = lengthOffset + sizeof(uint);
+        int nameBytes = Encoding.Unicode.GetByteCount(destination);
+        byte[] rename = new byte[nameOffset + nameBytes + sizeof(char)];
+        BinaryPrimitives.WriteUInt32LittleEndian(rename, replaceIfExists | posixSemantics);
+        BinaryPrimitives.WriteInt32LittleEndian(rename.AsSpan(lengthOffset), nameBytes);
+        Encoding.Unicode.GetBytes(destination, rename.AsSpan(nameOffset));
+
+        // Delete-only access keeps both the old snapshot and new opens readable across replacement.
+        int error;
+        using (var file = CreateFileW(Path.GetFullPath(temporary), deleteAccess, FileShare.ReadWrite | FileShare.Delete,
+                   IntPtr.Zero, openExisting, 0, IntPtr.Zero))
+        {
+            if (file.IsInvalid)
+                Marshal.ThrowExceptionForHR(Marshal.GetHRForLastWin32Error());
+            if (SetFileInformationByHandle(file, fileRenameInfoEx, rename, (uint)rename.Length))
+                return;
+            error = Marshal.GetLastPInvokeError();
+        }
+
+        // Some file systems do not support this rename mode. Preserve the ordinary same-directory move there.
+        if (error is 1 or 50)
+            File.Move(temporary, destination, overwrite: true);
+        else
+            Marshal.ThrowExceptionForHR(unchecked((int)0x80070000) | error);
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
+        IntPtr security, uint creation, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle file, int informationClass, byte[] information, uint size);
 }

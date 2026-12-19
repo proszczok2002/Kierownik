@@ -47,7 +47,7 @@ internal sealed class TelegramApi : IDisposable
     public Task<JsonElement> Send(long owner, string text, CancellationToken stop) =>
         Call("sendMessage", new { chat_id = owner, text }, stop);
 
-    public async Task SetCommands(long owner, bool nvda, bool restart, bool files, CancellationToken stop)
+    public async Task SetCommands(Settings settings, CancellationToken stop)
     {
         var commands = new List<object>
         {
@@ -56,16 +56,24 @@ internal sealed class TelegramApi : IDisposable
             new { command = "dyski", description = "Sprawdź miejsce na dyskach" },
             new { command = "diagnoza", description = "Sprawdź NVDA, serwer Remote i błędy Windows" }
         };
-        if (nvda)
+        if (settings.AllowNvda)
             commands.Add(new { command = "nvda", description = "Uruchom ponownie NVDA" });
-        if (restart)
+        if (settings.AllowRestart)
+        {
             commands.Add(new { command = "restart", description = "Restart Windows po odpowiedzi tak" });
-        if (files)
+            commands.Add(new { command = "restartpo", description = "Restart po podanej liczbie sekund" });
+        }
+        if (settings.AllowShutdown)
+        {
+            commands.Add(new { command = "wylacz", description = "Wyłącz komputer po odpowiedzi tak" });
+            commands.Add(new { command = "wylaczpo", description = "Wyłącz komputer po podanej liczbie sekund" });
+        }
+        if (settings.Inbox.Length > 0)
         {
             commands.Add(new { command = "pliki", description = "Pokaż pliki ze wspólnego folderu" });
             commands.Add(new { command = "pobierz", description = "Pobierz plik z listy" });
         }
-        await Call("setMyCommands", new { commands, scope = new { type = "chat", chat_id = owner } }, stop);
+        await Call("setMyCommands", new { commands, scope = new { type = "chat", chat_id = settings.Owner } }, stop);
     }
 
     public async Task<string> Receive(string fileId, string name, Settings settings, long maxBytes,

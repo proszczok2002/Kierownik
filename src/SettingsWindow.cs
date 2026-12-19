@@ -16,6 +16,7 @@ internal sealed class SettingsWindow : Form
     private readonly TextBox inbox = new();
     private readonly NumericUpDown transfer = new() { Minimum = 1, Maximum = 2000 };
     private readonly CheckBox restart = new() { Text = "Zezwól na zdalny &restart Windows", AutoSize = true };
+    private readonly CheckBox shutdown = new() { Text = "Zezwól na zdalne &wyłączenie komputera", AutoSize = true };
     private readonly CheckBox nvda = new() { Text = "Zezwól na zdalny restart &NVDA", AutoSize = true };
     private readonly TextBox account = new();
     private readonly TextBox executable = new();
@@ -72,6 +73,7 @@ internal sealed class SettingsWindow : Form
 
         var system = AddTab("Windows");
         AddWide(system, restart);
+        AddWide(system, shutdown);
         AddWide(system, nvda);
         AddField(system, "&Konto Windows dla NVDA", account);
         AddField(system, "Ścieżka do nvda.&exe", executable, Button("Wybierz nvda.exe", BrowseNvda));
@@ -112,6 +114,7 @@ internal sealed class SettingsWindow : Form
         inbox.Text = current.Inbox;
         transfer.Value = Math.Clamp(current.TransferLimitMb, 1, 2000);
         restart.Checked = current.AllowRestart;
+        shutdown.Checked = current.AllowShutdown;
         nvda.Checked = current.AllowNvda;
         account.Text = current.WindowsAccount.Length == 0 ? defaultAccount : current.WindowsAccount;
         executable.Text = current.NvdaExe.Length == 0 ? DefaultNvda() : current.NvdaExe;
@@ -195,6 +198,7 @@ internal sealed class SettingsWindow : Form
             Inbox = folder,
             TransferLimitMb = (int)transfer.Value,
             AllowRestart = restart.Checked,
+            AllowShutdown = shutdown.Checked,
             AllowNvda = nvda.Checked,
             WindowsAccount = account.Text.Trim(),
             WindowsSid = sid,

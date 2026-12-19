@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
@@ -7,13 +9,15 @@ using System.Text.Json;
 namespace Kierownik;
 
 internal sealed class Bot(AppStorage storage, Func<Settings, CancellationToken, Task<string>> restartNvda,
-    Func<CancellationToken, Task<bool>> restartWindows, Func<BootStamp?>? readLastBoot = null,
-    DiskMonitoring? diskMonitoring = null)
+    Action<PowerRequest> requestPower, Func<BootStamp?>? readLastBoot = null,
+    DiskMonitoring? diskMonitoring = null, TimeProvider? timeProvider = null)
 {
+    private static readonly TimeSpan ConfirmationWindow = TimeSpan.FromSeconds(90);
     private readonly Func<BootStamp?> lastBoot = readLastBoot ?? SystemActions.LastBoot;
     private readonly DiskMonitoring monitor = diskMonitoring ?? new DiskMonitoring(storage);
     private readonly UploadReceipts receipts = new();
-    private (long SentAt, long Timestamp)? pendingRestart;
+    private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
+    private PendingPower? pendingPower;
     private string? currentStatus;
     private long statusWritten;
     private string? commandProfile;
@@ -32,7 +36,7 @@ internal sealed class Bot(AppStorage storage, Func<Settings, CancellationToken, 
                 if (!settings.Enabled)
                 {
                     localApi.Stop();
-                    pendingRestart = null;
+                    pendingPower = null;
                     commandProfile = null;
                     receipts.Clear();
                     Publish("Odbieranie poleceń wyłączone w ustawieniach.");
@@ -57,14 +61,13 @@ internal sealed class Bot(AppStorage storage, Func<Settings, CancellationToken, 
                     receipts.Clear();
                     receiptProfile = profile;
                 }
-                string settingsProfile = $"{profile}:{settings.AllowNvda}:{settings.AllowRestart}:{settings.Inbox.Length > 0}";
+                string settingsProfile = $"{profile}:{settings.AllowNvda}:{settings.AllowRestart}:{settings.AllowShutdown}:{settings.Inbox.Length > 0}";
                 if (commandProfile != settingsProfile)
                 {
-                    pendingRestart = null;
+                    pendingPower = null;
                     try
                     {
-                        await api.SetCommands(settings.Owner, settings.AllowNvda, settings.AllowRestart,
-                            settings.Inbox.Length > 0, stop);
+                        await api.SetCommands(settings, stop);
                     }
                     catch (TelegramError error) when (error.Code == 400)
                     {
@@ -91,7 +94,7 @@ internal sealed class Bot(AppStorage storage, Func<Settings, CancellationToken, 
                     // A save during long polling must invalidate the previous owner's authorization.
                     if (settings != storage.LoadSettings())
                     {
-                        pendingRestart = null;
+                        pendingPower = null;
                         commandProfile = null;
                         settingsChanged = true;
                         break;
@@ -100,15 +103,15 @@ internal sealed class Bot(AppStorage storage, Func<Settings, CancellationToken, 
                         (offset is long previous && id < previous))
                         continue;
                     offset = id + 1;
-                    // Save before acting so an unclean shutdown cannot replay a restart.
+                    // Save before acting so an unclean shutdown cannot replay a power command.
                     storage.SaveState(new PollState(profile, offset.Value, DateTimeOffset.UtcNow));
                     var message = update.Get("message");
                     if (!IsOwnerMessage(message, settings.Owner, DateTimeOffset.UtcNow))
                         continue;
                     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
                     deadline.CancelAfter(TimeSpan.FromMinutes(40));
-                    var effective = settings.Mode == ApiMode.Managed ? settings with { ApiFiles = localApi.MediaPath } : settings;
-                    try { await Dispatch(api, effective, message, id, profile, deadline.Token); }
+                    string? managedMediaPath = settings.Mode == ApiMode.Managed ? localApi.MediaPath : null;
+                    try { await Dispatch(api, settings, message, id, profile, managedMediaPath, deadline.Token); }
                     catch (UserError error) { await api.Send(settings.Owner, error.Message, stop); }
                     catch (Exception error) when (!stop.IsCancellationRequested)
                     {
@@ -143,12 +146,12 @@ internal sealed class Bot(AppStorage storage, Func<Settings, CancellationToken, 
     }
 
     private async Task Dispatch(TelegramApi api, Settings settings, JsonElement message, long update, string profile,
-        CancellationToken stop)
+        string? managedMediaPath, CancellationToken stop)
     {
         async Task Reply(string text) => await api.Send(settings.Owner, text, stop);
         string text = message.Get("forward_origin").ValueKind == JsonValueKind.Undefined
             ? message.String("text")?.Trim() ?? "" : "";
-        var parts = text.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var parts = text.Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         string command = parts.ElementAtOrDefault(0)?.Split('@')[0].ToLowerInvariant() ?? "";
         string argument = parts.ElementAtOrDefault(1) ?? "";
         long receiveLimit = Math.Min(settings.TransferLimitMb, settings.LocalApi ? 2000 : 20) * 1_000_000L;
@@ -160,7 +163,9 @@ internal sealed class Bot(AppStorage storage, Func<Settings, CancellationToken, 
                 var help = new StringBuilder("Kierownik\n/status – system, RAM i czas pracy\n/dyski – wolne miejsce\n" +
                     "/diagnoza – NVDA, dostępność Remote i błędy Windows");
                 if (settings.AllowRestart)
-                    help.Append("\n/restart – restart Windows po odpowiedzi „tak”");
+                    help.Append("\n/restart – restart Windows\n/restartpo 300 – restart po 300 sekundach");
+                if (settings.AllowShutdown)
+                    help.Append("\n/wylacz – wyłączenie komputera\n/wylaczpo 300 – wyłączenie po 300 sekundach");
                 if (settings.AllowNvda)
                     help.Append("\n/nvda – uruchom ponownie NVDA");
                 if (settings.Inbox.Length > 0)
@@ -178,29 +183,37 @@ internal sealed class Bot(AppStorage storage, Func<Settings, CancellationToken, 
             case "/diagnoza":
                 await Reply(await Diagnostics.Report(settings, stop));
                 return;
-            case "/restart":
-                if (!settings.AllowRestart)
-                    throw new UserError("Restart Windows jest wyłączony w ustawieniach.");
-                pendingRestart = null;
+            case "/restart" or "/restartpo" or "/wylacz" or "/wylaczpo":
+                var request = ReadPowerRequest(command, argument, settings);
+                if (pendingPower is { } waiting && clock.GetElapsedTime(waiting.Timestamp) < ConfirmationWindow)
+                    throw new UserError("Czekam na odpowiedź na poprzednie polecenie zasilania. Napisz „nie”, aby je anulować.");
+                pendingPower = null;
                 long sentAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 var prompt = await api.Send(settings.Owner,
-                    "Zrestartować Windows? Odpowiedz „tak” w ciągu 90 sekund albo „nie”, żeby anulować. " +
+                    $"{request.Question}? Odpowiedz „tak” w ciągu 90 sekund albo „nie”, żeby anulować. " +
                     "Windows może zaczekać na zapisanie otwartych dokumentów.", stop);
-                pendingRestart = (prompt.Number("date") ?? sentAt, Stopwatch.GetTimestamp());
+                pendingPower = new(request, prompt.Number("date") ?? sentAt, clock.GetTimestamp());
                 return;
             case "tak" or "nie" when argument.Length == 0 && text.Equals(command, StringComparison.OrdinalIgnoreCase)
-                && pendingRestart is { } pending && message.Number("date") >= pending.SentAt:
-                pendingRestart = null;
-                if (!settings.AllowRestart || Stopwatch.GetElapsedTime(pending.Timestamp) > TimeSpan.FromSeconds(90))
-                    throw new UserError("Potwierdzenie wygasło. Wpisz ponownie /restart.");
+                && pendingPower is { } pending && message.Number("date") >= pending.SentAt:
+                pendingPower = null;
+                if (clock.GetElapsedTime(pending.Timestamp) >= ConfirmationWindow)
+                    throw new UserError("Potwierdzenie wygasło. Wyślij polecenie ponownie.");
                 if (command == "nie")
                 {
-                    await Reply("Restart Windows anulowany.");
+                    await Reply(pending.Request.Restart ? "Restart Windows anulowany." : "Wyłączenie komputera anulowane.");
                     return;
                 }
                 await SendReceipts(api, settings.Owner, stop);
-                await Reply("Zlecam Windows restart. Dam znać, gdy Windows i Kierownik wrócą.");
-                await RequestRestart(profile, stop);
+                if (pending.Request.DelaySeconds == 0)
+                    await Reply(pending.Request.Restart
+                        ? "Zlecam Windows restart. Dam znać, gdy Windows i Kierownik wrócą."
+                        : "Zlecam Windows wyłączenie komputera.");
+                SubmitPowerRequest(pending.Request, settings, profile, stop);
+                if (pending.Request.DelaySeconds > 0)
+                    await Reply(pending.Request.Restart
+                        ? $"Windows przyjął restart za {pending.Request.DelaySeconds} s. Dam znać, gdy Windows i Kierownik wrócą."
+                        : $"Windows przyjął wyłączenie komputera za {pending.Request.DelaySeconds} s.");
                 return;
             case "/nvda":
                 if (!settings.AllowNvda)
@@ -231,7 +244,8 @@ internal sealed class Bot(AppStorage storage, Func<Settings, CancellationToken, 
                 RequireInbox(settings);
                 if (media.Size > receiveLimit)
                     throw new UserError($"Plik przekracza limit pobierania {receiveLimit / 1_000_000} MB.");
-                string saved = await api.Receive(media.Id, name, settings, receiveLimit, stop);
+                var transferSettings = managedMediaPath is null ? settings : settings with { ApiFiles = managedMediaPath };
+                string saved = await api.Receive(media.Id, name, transferSettings, receiveLimit, stop);
                 receipts.Add(saved);
             }
             catch (Exception error) when (!stop.IsCancellationRequested || error is OperationCanceledException)
@@ -243,22 +257,63 @@ internal sealed class Bot(AppStorage storage, Func<Settings, CancellationToken, 
             await Reply("Użyj /start, aby wyświetlić komendy.");
     }
 
-    private async Task RequestRestart(string profile, CancellationToken stop)
+    private static PowerRequest ReadPowerRequest(string command, string argument, Settings settings)
     {
-        storage.SaveRestartNotice(new RestartNotice(profile, lastBoot(), DateTimeOffset.UtcNow));
+        bool restart = command is "/restart" or "/restartpo";
+        if (restart ? !settings.AllowRestart : !settings.AllowShutdown)
+            throw new UserError(restart ? "Restart Windows jest wyłączony w ustawieniach." :
+                "Wyłączenie komputera jest wyłączone w ustawieniach.");
+
+        if (command is "/restartpo" or "/wylaczpo")
+        {
+            if (!uint.TryParse(argument, NumberStyles.None, CultureInfo.InvariantCulture, out uint seconds) ||
+                seconds is 0 or > PowerRequest.MaximumDelaySeconds)
+                throw new UserError($"Wpisz {command} i liczbę sekund od 1 do {PowerRequest.MaximumDelaySeconds}, np. {command} 300.");
+            return new(restart, seconds);
+        }
+
+        if (argument.Length > 0)
+            throw new UserError($"Wpisz {command} bez argumentów albo {command}po z liczbą sekund.");
+        return new(restart, 0);
+    }
+
+    private void SubmitPowerRequest(PowerRequest request, Settings settings, string profile, CancellationToken stop)
+    {
+        stop.ThrowIfCancellationRequested();
+        var previousNotice = storage.LoadRestartNotice();
+        string action = request.Restart ? "restartu" : "wyłączenia komputera";
+        storage.Log($"Właściciel potwierdził polecenie {action} (opóźnienie: {request.DelaySeconds} s).");
+        if (request.Restart)
+        {
+            var boot = lastBoot();
+            var requestedAt = DateTimeOffset.UtcNow;
+            storage.SaveRestartNotice(new(profile, boot, requestedAt, request.DelaySeconds));
+        }
+        else if (previousNotice is not null)
+            storage.ClearRestartNotice();
+
         try
         {
-            storage.Log("Właściciel potwierdził restart Windows.");
-            if (await restartWindows(stop))
-                return;
+            if (settings != storage.LoadSettings())
+                throw new UserError("Ustawienia zmieniły się podczas potwierdzania. Wyślij polecenie ponownie.");
+            stop.ThrowIfCancellationRequested();
+            requestPower(request);
         }
-        catch (Exception) when (!stop.IsCancellationRequested)
+        catch (Exception error)
         {
-            storage.ClearRestartNotice();
+            if (previousNotice is null)
+                storage.ClearRestartNotice();
+            else
+                storage.SaveRestartNotice(previousNotice);
+            if (error is Win32Exception windowsError)
+            {
+                storage.Log($"Windows odrzucił polecenie {action} (kod {windowsError.NativeErrorCode}).");
+                throw new UserError(windowsError.NativeErrorCode == 1115
+                    ? "Windows ma już rozpoczętą operację wyłączenia lub restartu."
+                    : $"Windows odrzucił polecenie {action}. Szczegóły są w dzienniku Kierownika.");
+            }
             throw;
         }
-        storage.ClearRestartNotice();
-        throw new UserError("Windows odrzucił polecenie restartu. Szczegóły są w dzienniku Kierownika.");
     }
 
     private async Task NotifyRestart(TelegramApi api, long owner, string profile, CancellationToken stop)
@@ -267,9 +322,13 @@ internal sealed class Bot(AppStorage storage, Func<Settings, CancellationToken, 
         if (notice is null || notice.Profile != profile)
             return;
         var boot = lastBoot();
-        if (boot is null || boot == notice.PreviousBoot ||
-            (notice.PreviousBoot is null && boot.Time <= notice.RequestedAt))
+        if (boot is null || boot == notice.PreviousBoot || boot.Time <= notice.RequestedAt)
             return;
+        if (boot.Time < notice.RequestedAt.AddSeconds(notice.DelaySeconds))
+        {
+            storage.ClearRestartNotice();
+            return;
+        }
         await api.Send(owner, $"{Environment.MachineName}: Windows uruchomił się ponownie. Kierownik jest online.", stop);
         storage.ClearRestartNotice();
     }
@@ -308,6 +367,7 @@ internal sealed class Bot(AppStorage storage, Func<Settings, CancellationToken, 
     }
 
     private sealed record Media(string Id, string? Name, string Extension, long? Size);
+    private sealed record PendingPower(PowerRequest Request, long SentAt, long Timestamp);
 
     private void Publish(string status)
     {

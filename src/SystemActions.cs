@@ -98,24 +98,6 @@ internal static class SystemActions
             : "Proces NVDA: brak w sesjach konta wybranego w ustawieniach.";
     }
 
-    public static async Task<bool> RestartWindows(CancellationToken stop)
-    {
-        using var process = Process.Start(new ProcessStartInfo
-        {
-            FileName = Path.Combine(Environment.SystemDirectory, "shutdown.exe"),
-            ArgumentList = { "/r", "/t", "0", "/d", "p:0:0", "/c", "Kierownik – restart zatwierdzony przez właściciela" },
-            UseShellExecute = false,
-            CreateNoWindow = true
-        });
-        if (process is null)
-            return false;
-        await process.WaitForExitAsync(stop);
-        if (process.ExitCode == 0)
-            return true;
-        AppStorage.Installed.Log($"Windows odrzucił restart (kod {process.ExitCode}).");
-        return false;
-    }
-
     public static Task<string> RestartNvda(Settings settings, CancellationToken stop) => Task.Run(() =>
     {
         if (!File.Exists(settings.NvdaExe))
