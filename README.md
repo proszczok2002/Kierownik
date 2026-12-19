@@ -1,11 +1,11 @@
 # Kierownik
 
-Kierownik odbiera polecenia z prywatnego czatu Telegram i obsługuje komputer z Windows. Ma ikonę w zasobniku, skrót na pulpicie i wpis w „Programy i funkcje”. Usługa „Kierownik” startuje wraz z systemem, a ikona pojawia się po zalogowaniu. Instalator 1.0.3 zawiera lokalne Bot API i wymaga [.NET Desktop Runtime 10 dla Windows x64](https://dotnet.microsoft.com/download/dotnet/10.0).
+Kierownik odbiera polecenia z prywatnego czatu Telegram i obsługuje komputer z Windows. Ma ikonę w zasobniku, skrót na pulpicie i wpis w „Programy i funkcje”. Usługa „Kierownik” startuje wraz z systemem, a ikona pojawia się po zalogowaniu. Instalator Windows x64 zawiera środowisko .NET i lokalne Bot API.
 
 ## Pobieranie
 
-- [Pobierz instalator Kierownik 1.0.2 dla Windows x64](https://github.com/proszczok2002/Kierownik/releases/download/v1.0.2/Kierownik-1.0.2-Setup-x64.exe)
-- [Sprawdź sumę SHA-256 instalatora](https://github.com/proszczok2002/Kierownik/releases/download/v1.0.2/Kierownik-1.0.2-Setup-x64.sha256)
+- [Pobierz instalator Kierownik 1.0.3 dla Windows x64](https://github.com/proszczok2002/Kierownik/releases/download/v1.0.3/Kierownik-1.0.3-Setup-x64.exe)
+- [Sprawdź sumę SHA-256 instalatora](https://github.com/proszczok2002/Kierownik/releases/download/v1.0.3/Kierownik-1.0.3-Setup-x64.sha256)
 - [Zobacz najnowsze wydanie](https://github.com/proszczok2002/Kierownik/releases/latest)
 
 Kierownik jest dostępny do pobrania i używania do obsługi własnych komputerów.

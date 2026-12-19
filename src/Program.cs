@@ -10,8 +10,6 @@ internal static class Program
     private static int Main(string[] args)
     {
         string? command = args.FirstOrDefault();
-        if (command == "--setup-check-runtime")
-            return 0;
         if (command == "--service")
         {
             ServiceBase.Run(new KierownikService());

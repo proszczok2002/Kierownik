@@ -18,7 +18,8 @@ $staging = Join-Path ([IO.Path]::GetFullPath($WorkDirectory)) ('setup-' + [Guid]
 $publication = Join-Path $staging 'publish'
 New-Item -ItemType Directory -Force -Path $publication | Out-Null
 $project = Join-Path $root 'src\Kierownik.csproj'
-$publishArgs = @('publish', $project, '-c', 'Release', '-r', 'win-x64', '--no-self-contained',
+$publishArgs = @('publish', $project, '-c', 'Release', '-r', 'win-x64', '--self-contained',
+    '--artifacts-path', (Join-Path $staging 'dotnet'),
     '-p:PublishSingleFile=true',
     '-p:DebugType=None', '-p:DebugSymbols=false', '-o', $publication, '--nologo')
 & $DotNet @publishArgs
@@ -30,9 +31,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Nie udało się zbudować instalatora.' }
 
 $builtInstaller = Join-Path $staging "Kierownik-$version-Setup-x64.exe"
 $hash = Get-FileHash -LiteralPath $builtInstaller
-New-Item -ItemType Directory -Force -Path (Join-Path $root 'Installfiles') | Out-Null
-$installer = Join-Path $root "Installfiles\Kierownik-$version-Setup-x64.exe"
-Move-Item -LiteralPath $builtInstaller -Destination $installer -Force
+New-Item -ItemType Directory -Force -Path (Join-Path $root 'dist') | Out-Null
+$installer = Join-Path $root "dist\Kierownik-$version-Setup-x64.exe"
+Copy-Item -LiteralPath $builtInstaller -Destination $installer -Force
 "$($hash.Hash)  $([IO.Path]::GetFileName($installer))" |
-    Set-Content -LiteralPath (Join-Path $root "Installfiles\Kierownik-$version-Setup-x64.sha256") -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $root "dist\Kierownik-$version-Setup-x64.sha256") -Encoding ASCII
 Get-FileHash -LiteralPath $installer
